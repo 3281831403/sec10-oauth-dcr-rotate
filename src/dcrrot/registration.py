@@ -58,20 +58,27 @@ def _hash(label, parts):
 
 
 def _client_id(meta, kind, now):
-    return PREFIX + _hash("id", [",".join(meta["redirect_uris"]), int(now)])[:16]
+    return PREFIX + _hash("id", [kind, ",".join(meta["redirect_uris"]), int(now)])[:16]
 
 
-def _secret_value(client_id, now):
-    return _hash("sec", [client_id, int(now)])[:SECRET_HEX]
+def _secret_value(client_id, now, sequence=0):
+    return _hash("sec", [client_id, int(now), int(sequence)])[:SECRET_HEX]
 
 
 def _check_method(meta, kind):
-    return None
+    """The authentication method has to be one this kind allows."""
+    entry = _policy(kind)
+    method = meta["token_endpoint_auth_method"]
+    if method not in entry["method"]:
+        raise ValueError(ERROR)
+    return method
 
 
 def _check_uri(uri, limit):
     text = _text(uri, limit)
     if text != text.lower():
+        raise ValueError(ERROR)
+    if any(ch.isspace() for ch in text) or "*" in text or "#" in text:
         raise ValueError(ERROR)
     if not (text.startswith("https://") or text.startswith("http://localhost/")):
         raise ValueError(ERROR)
@@ -90,7 +97,7 @@ def _reject(result, stage, reason, stages):
 
 def registration_policy(kind=DEFAULT_KIND):
     """Report what a client kind is allowed to register with."""
-    entry = POLICIES[DEFAULT_KIND]
+    entry = _policy(kind)
     return {
         "kind": kind,
         "secret_len": entry["secret_len"],
@@ -109,11 +116,14 @@ def validate_metadata(metadata, kind=DEFAULT_KIND):
     raw = metadata["redirect_uris"]
     if not isinstance(raw, (list, tuple)) or not raw:
         raise ValueError(ERROR)
-    uris = [_check_uri(item, 256) for item in raw]
+    uris = sorted({_check_uri(item, 256) for item in raw})
     if len(uris) > entry["max_redirects"]:
         raise ValueError(ERROR)
-    grants = list(metadata["grant_types"])
-    if not isinstance(grants, (list, tuple)) or not grants:
+    raw_grants = metadata["grant_types"]
+    if not isinstance(raw_grants, (list, tuple)) or not raw_grants:
+        raise ValueError(ERROR)
+    grants = sorted({_text(item, 64) for item in raw_grants})
+    if any(item not in ALLOWED_GRANTS for item in grants):
         raise ValueError(ERROR)
     method = _text(metadata["token_endpoint_auth_method"], 32)
     if method not in METHODS:
@@ -121,7 +131,7 @@ def validate_metadata(metadata, kind=DEFAULT_KIND):
     return {
         "client_name": name,
         "redirect_uris": uris,
-        "grant_types": sorted(set(grants)),
+        "grant_types": grants,
         "token_endpoint_auth_method": method,
     }
 
@@ -143,22 +153,35 @@ def register(metadata, kind=DEFAULT_KIND, now=0):
     }
     if entry["secret_len"] == 0:
         return {"client": client, "secret": ""}
-    value = _secret_value(client["client_id"], now)
+    value = _secret_value(client["client_id"], now, 0)
     client["secrets"] = [{"value": value, "issued": int(now), "retired": None}]
     return {"client": client, "secret": value}
 
 
 def rotate_secret(client, now):
     """Retire the live secret and hand out a fresh one."""
+    entry = _policy(client.get("kind"))
+    if entry["secret_len"] == 0 or not client.get("secrets"):
+        raise ValueError(ERROR)
     now = int(now)
-    secrets = [
-        dict(item)
-        for item in client["secrets"]
-    ]
+    secrets = []
+    for item in client["secrets"]:
+        item = dict(item)
+        if item["retired"] is None:
+            item["retired"] = now
+        secrets.append(item)
     secrets.append(
-        {"value": _secret_value(client["client_id"], now), "issued": now, "retired": None}
+        {
+            "value": _secret_value(client["client_id"], now, len(secrets)),
+            "issued": now,
+            "retired": None,
+        }
     )
     return dict(client, secrets=secrets)
+
+
+def _matches(value, secret):
+    return hmac.compare_digest(value.encode("utf-8"), secret.encode("utf-8"))
 
 
 def authenticate(client, secret, now):
@@ -166,17 +189,15 @@ def authenticate(client, secret, now):
     if not isinstance(secret, str) or not secret:
         return "unknown"
     now = int(now)
-    for item in client["secrets"]:
-        if item["retired"] is None and item["value"].lower() == secret.lower():
-            return "current"
     entry = _policy(client["kind"])
     for item in client["secrets"]:
-        if item["retired"] is None:
+        if not _matches(item["value"], secret):
             continue
-        if hmac.compare_digest(item["value"], secret):
-            if int(now) >= int(item["retired"]):
-                return "grace"
-            return "expired"
+        if item["retired"] is None:
+            return "current"
+        if now - int(item["retired"]) <= entry["overlap"]:
+            return "grace"
+        return "expired"
     return "unknown"
 
 
@@ -197,7 +218,10 @@ def run_registration(metadata, kind=DEFAULT_KIND, now=0):
         _check_method(meta, kind)
     except (KeyError, ValueError):
         return _reject(result, "policy", "method_not_allowed", STAGES)
-    issued = register(metadata, kind, now)
+    try:
+        issued = register(metadata, kind, now)
+    except (KeyError, TypeError, ValueError):
+        return _reject(result, "issue", "issue_failed", STAGES)
     result["state"] = "registered"
     result["stage"] = "settle"
     result["reason"] = ""
@@ -211,15 +235,18 @@ def run_auth(client, secret, now):
     """Walk parse, lookup, match, window and settle over one secret."""
     result = {"state": "rejected", "stage": "parse", "reason": "", "stages": [],
               "client": None, "secret_kind": ""}
-    if not isinstance(client, dict) or not isinstance(secret, str) or not secret:
+    if (not isinstance(client, dict) or not isinstance(secret, str) or not secret
+            or not isinstance(client.get("secrets"), (list, tuple))):
         return _reject(result, "parse", "malformed_secret", AUTH_STAGES)
+    now = int(now)
     matched = None
-    for item in client.get("secrets", ()):
-        if hmac.compare_digest(item["value"], secret):
+    for item in client["secrets"]:
+        if _matches(item["value"], secret):
             matched = item
             break
     if matched is None:
         return _reject(result, "lookup", "unknown_secret", AUTH_STAGES)
+    entry = _policy(client.get("kind"))
     result["client"] = dict(client)
     if matched["retired"] is None:
         result["state"] = "accepted"
@@ -227,8 +254,7 @@ def run_auth(client, secret, now):
         result["stages"] = list(AUTH_STAGES[: AUTH_STAGES.index("match") + 1])
         result["secret_kind"] = "current"
         return result
-    entry = _policy(client["kind"])
-    if int(now) - int(matched["retired"]) > entry["overlap"]:
+    if now - int(matched["retired"]) > entry["overlap"]:
         return _reject(result, "window", "expired_secret", AUTH_STAGES)
     result["state"] = "accepted"
     result["stage"] = "settle"
